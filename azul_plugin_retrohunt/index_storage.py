@@ -1,7 +1,7 @@
 """Small read-only object-store shim for Retroindexer-published BigGrep files.
 
-Only the publisher writes blobs.  The consumer uses the existing layout:
-``<prefix>/<sha256>.bgi`` and ``<prefix>/<sha256>.ready``.
+Only the publisher writes blobs. The consumer supports legacy flat paths and
+partitioned ``<prefix>/<filetype>/<size>/<sha256>.*`` object keys.
 """
 
 from __future__ import annotations
@@ -42,51 +42,75 @@ class S3IndexStorage:
 
     def __init__(self):
         try:
-            import boto3
-            from botocore.config import Config
+            from minio import Minio
+            from minio.credentials import (
+                AWSConfigProvider,
+                ChainedProvider,
+                EnvAWSProvider,
+                IamAwsProvider,
+            )
+            from urllib3 import PoolManager, Retry, Timeout
         except ImportError as exc:
-            raise IndexStorageError("S3 backend requires boto3") from exc
+            raise IndexStorageError("S3 backend requires minio") from exc
 
         self.bucket = os.getenv("AZUL_INDEX_S3_BUCKET", "").strip()
         if not self.bucket:
             raise IndexStorageError("AZUL_INDEX_S3_BUCKET is required for S3 storage")
+
         endpoint = os.getenv("AZUL_INDEX_S3_ENDPOINT", "").strip()
-        if endpoint and not endpoint.startswith(("http://", "https://")):
-            secure = _enabled(os.getenv("AZUL_INDEX_S3_SECURE", "true"))
-            endpoint = ("https://" if secure else "http://") + endpoint
+        secure = _enabled(os.getenv("AZUL_INDEX_S3_SECURE", "true"))
+        if endpoint.startswith(("http://", "https://")):
+            from urllib.parse import urlsplit
+
+            url = urlsplit(endpoint)
+            if not url.netloc or url.path not in ("", "/") or url.query or url.fragment:
+                raise IndexStorageError("AZUL_INDEX_S3_ENDPOINT must be a host with optional port")
+            secure = url.scheme == "https"
+            endpoint = url.netloc
+        if not endpoint:
+            endpoint = "s3.amazonaws.com"
+            secure = True
+
         access = os.getenv("AZUL_INDEX_S3_ACCESS_KEY", "").strip()
         secret = os.getenv("AZUL_INDEX_S3_SECRET_KEY", "").strip()
         if bool(access) != bool(secret):
             raise IndexStorageError("Both S3 access and secret keys must be provided together")
-        kwargs = {
-            "region_name": os.getenv("AZUL_INDEX_S3_REGION") or None,
-            "endpoint_url": endpoint or None,
-            "config": Config(connect_timeout=30, read_timeout=60, retries={"mode": "standard", "max_attempts": 3}),
-        }
-        if access:
-            kwargs.update(aws_access_key_id=access, aws_secret_access_key=secret)
-        self.client = boto3.client("s3", **kwargs)
+
+        # Preserve environment/instance-role authentication when explicit keys are absent.
+        credentials = None if access else ChainedProvider([EnvAWSProvider(), AWSConfigProvider(), IamAwsProvider()])
+        http = PoolManager(
+            timeout=Timeout(connect=30, read=60),
+            retries=Retry(total=3, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504]),
+        )
+        self.client = Minio(
+            endpoint,
+            access_key=access or None,
+            secret_key=secret or None,
+            secure=secure,
+            region=os.getenv("AZUL_INDEX_S3_REGION") or None,
+            credentials=credentials,
+            http_client=http,
+        )
 
     def list_keys(self, prefix: str) -> Iterator[str]:
-        """List S3 object keys below the requested prefix."""
-        paginator = self.client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
-            for item in page.get("Contents", []):
-                yield item["Key"]
+        """List all S3 keys recursively, including nested format/size partitions."""
+        for obj in self.client.list_objects(self.bucket, prefix=prefix, recursive=True):
+            if obj.object_name is not None:
+                yield obj.object_name
 
     def object_size(self, key: str) -> int:
-        """Read the S3 object size from its HEAD response."""
-        return int(self.client.head_object(Bucket=self.bucket, Key=key)["ContentLength"])
+        """Read object size without downloading its body."""
+        return int(self.client.stat_object(self.bucket, key).size)
 
     @contextmanager
     def read_chunks(self, key: str) -> Iterator[Iterator[bytes]]:
-        """Stream S3 bytes in chunks, closing the response afterwards."""
-        result = self.client.get_object(Bucket=self.bucket, Key=key)
-        body = result["Body"]
+        """Stream the object in bounded chunks, releasing its HTTP connection."""
+        response = self.client.get_object(self.bucket, key)
         try:
-            yield body.iter_chunks(chunk_size=1024 * 1024)
+            yield response.stream(amt=1024 * 1024)
         finally:
-            body.close()
+            response.close()
+            response.release_conn()
 
 
 class AzureIndexStorage:

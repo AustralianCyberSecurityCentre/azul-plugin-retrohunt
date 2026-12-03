@@ -1,8 +1,6 @@
 """Regression checks for bounded cloud-index search and storage adapters."""
 
 import hashlib
-import os
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -54,13 +52,13 @@ def make_storage():
     return MemoryStorage({hashlib.sha256(blob).hexdigest(): blob for blob in blobs})
 
 
-def test_s3_head_object_size():
+def test_minio_stat_object_size():
     storage = object.__new__(S3IndexStorage)
     storage.bucket = "test-bucket"
     storage.client = MagicMock()
-    storage.client.head_object.return_value = {"ContentLength": 1234}
+    storage.client.stat_object.return_value.size = 1234
     assert storage.object_size("prefix/hash.bgi") == 1234
-    storage.client.head_object.assert_called_once_with(Bucket="test-bucket", Key="prefix/hash.bgi")
+    storage.client.stat_object.assert_called_once_with("test-bucket", "prefix/hash.bgi")
 
 
 def test_bounded_batches_retain_verified_cache_files(tmp_path):
