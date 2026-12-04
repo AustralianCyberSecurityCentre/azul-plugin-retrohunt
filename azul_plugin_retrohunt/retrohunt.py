@@ -228,37 +228,68 @@ class RetrohuntService:
 
         return entity
 
-    def delete_hunt(self, hunt_id: str):
-        """Helper function to delete hunts when user requests."""
-        # Remove any scheduler reservation before deleting this hunt.
-        pool = self.redis.get(f"retrohunt:{hunt_id}:pool")
-        if pool:
-            pool_name = pool.decode() if isinstance(pool, bytes) else pool
-            self.redis.zrem(f"retrohunt:pool:{pool_name}:hunts", hunt_id)
-        # Delete the hunt record and lock
-        self.redis.delete(hunt_id)
-        self.redis.delete(f"retrohunt:{hunt_id}:lock")
-        # Distributed state is namespaced per hunt; remove it when deleting the hunt.
+    @staticmethod
+    def _decode(value):
+        """Decode Redis keys and values regardless of client response mode."""
+        return value.decode() if isinstance(value, bytes) else value
+
+    def _delete_hunt_state(self, hunt_id: str):
+        """Remove shard snapshots, manifests, leases and other per-hunt state."""
+        # Collect before deleting: mutating the keyspace during SCAN can skip keys.
         cursor = 0
+        keys_to_delete = []
         while True:
-            cursor, keys = self.redis.scan(cursor=cursor, match=f"retrohunt:{hunt_id}:*", count=100)
-            if keys:
-                self.redis.delete(*keys)
+            cursor, keys = self.redis.scan(cursor=cursor, match=f"retrohunt:{hunt_id}:*", count=200)
+            keys_to_delete.extend(keys)
             if cursor == 0:
                 break
+        for offset in range(0, len(keys_to_delete), 200):
+            self.redis.delete(*keys_to_delete[offset : offset + 200])
 
-        stream = "retrohunt-jobs"
+    def _cleanup_pool_entries(self, hunt_id: str, pool_name: str):
+        """Release a hunt's shared scheduler, waiting and worker-slot entries."""
+        prefix = f"retrohunt:pool:{pool_name}"
+        self.redis.zrem(f"{prefix}:hunts", hunt_id)
+        for suffix in ("waiting", "slots"):
+            key = f"{prefix}:{suffix}"
+            # ZSCAN permits bounded reads without loading a large pool into memory.
+            # Don't remove members during iteration, as it can skip others.
+            cursor = 0
+            members = []
+            while True:
+                cursor, entries = self.redis.zscan(cursor=cursor, match=f"{hunt_id}:*", count=200, name=key)
+                members.extend(member for member, _ in entries)
+                if cursor == 0:
+                    break
+            for offset in range(0, len(members), 200):
+                self.redis.zrem(key, *members[offset : offset + 200])
 
-        # Iterate through all stream entries
-        entries = self.redis.xrange(stream, min="-", max="+")
-        for entry_id, fields in entries:
-            # Decode Redis bytes
-            decoded = {k.decode(): v.decode() for k, v in fields.items()}
+    def delete_hunt(self, hunt_id: str):
+        """Delete a hunt and its distributed state, queue reservations and jobs."""
+        pool = self.redis.get(f"retrohunt:{hunt_id}:pool")
+        # Remove the parent first so the scheduler cannot admit new shards.
+        self.redis.delete(hunt_id)
+        if pool:
+            self._cleanup_pool_entries(hunt_id, self._decode(pool))
+        self._delete_hunt_state(hunt_id)
 
-            # Delete only entries for this hunt
-            if decoded.get("hunt_id") == hunt_id:
-                logger.info(f"Deleting stream entry {entry_id} for hunt {hunt_id}")
-                self.redis.xdel(stream, entry_id)
+        # ACK before XDEL so removed shard messages do not linger in the group's
+        # pending-entry list. The stream also contains the Submitted message.
+        stream = self.RETROHUNT_JOB
+        cursor = "-"
+        while True:
+            entries = self.redis.xrange(stream, min=cursor, max="+", count=200)
+            if not entries:
+                break
+            ids = []
+            for entry_id, fields in entries:
+                decoded = {self._decode(k): self._decode(v) for k, v in fields.items()}
+                if decoded.get("hunt_id") == hunt_id:
+                    ids.append(entry_id)
+            if ids:
+                self.redis.xack(stream, self.RETROHUNT_GROUP, *ids)
+                self.redis.xdel(stream, *ids)
+            cursor = f"({self._decode(entries[-1][0])}"
 
     def run_periodic_tasks(self):
         """Used in cronjob to remove redis jobs and entries older than cleanup_delay days."""
@@ -270,108 +301,157 @@ class RetrohuntService:
         self._cleanup_hunts(cutoff_30d, cutoff_3d)
         self._cleanup_stream(cutoff_30d, cutoff_3d)
         self._cleanup_locks()
+        self._cleanup_orphaned_shards()
+        self._cleanup_scheduler_pools()
 
-    from datetime import datetime
-
-    def _cleanup_hunts(self, cutoff_30d, cutoff_3d):
-        """Remove RetrohuntEntity entries older than cleanup_delay days, or older than 3 days if not completed."""
-        # Only match hunt keys, not streams or other retrohunt_* keys
+    def _cleanup_hunts(self, cutoff_long, cutoff_short):
+        """Age off completed hunts later than unfinished hunts."""
         logger.info("Cleaning hunts...")
-        pattern = "hunt_*"
+        # Snapshot key names first so deleting a hunt does not disrupt SCAN.
         cursor = 0
+        hunt_keys = []
         while True:
-            cursor, keys = self.redis.scan(cursor=cursor, match=pattern, count=100)
-
-            for key in keys:
-                # Redis always returns bytes for keys
-                key_str = key.decode()
-
-                raw = self.redis.get(key_str)
-                if not raw:
-                    self.redis.delete(key_str)
-                    continue
-
-                try:
-                    event = azm.RetrohuntEvent.model_validate_json(raw)
-                    ts_str = event.entity.submitted_time
-                    status = event.entity.status
-
-                    if not ts_str:
-                        self.redis.delete(key_str)
-                        continue
-
-                    submitted = event.entity.submitted_time
-                    if submitted is not None and submitted.tzinfo is not None:
-                        submitted = submitted.replace(tzinfo=timezone.utc)
-
-                except Exception as e:
-                    logger.error(f"Error parsing hunt {e}")
-                    continue
-                # Delete if older than 30 days
-                if submitted < cutoff_30d:
-                    logger.info(f"Ageing off {key_str}")
-                    self.delete_hunt(key_str)
-                    continue
-
-                # Delete if older than 3 days AND not completed
-                if submitted < cutoff_3d and status != azm.RetrohuntEvent.RetrohuntAction.Completed:
-                    logger.info(f"Ageing off incomplete entry {key_str}")
-                    self.delete_hunt(key_str)
-                    continue
-
+            cursor, keys = self.redis.scan(cursor=cursor, match="hunt_*", count=200)
+            hunt_keys.extend(keys)
             if cursor == 0:
                 break
 
-    def _cleanup_stream(self, cutoff_30d, cutoff_3d):
-        """Remove stream entries older than cleanup_delay days or whose hunts are stale or missing."""
-        logger.info("Cleaning streams...")
-        stream = "retrohunt-jobs"
-
-        # xrange returns a list of (entry_id, {field: value})
-        entries = self.redis.xrange(stream, min="-", max="+")
-
-        for entry_id, fields in entries:
-            # entry_id is already a string in real Redis
-            entry_id = entry_id.decode() if isinstance(entry_id, bytes) else entry_id
-
-            ms_str, _ = entry_id.split("-")
-            ts = datetime.fromtimestamp(int(ms_str) / 1000, tz=timezone.utc)
-
-            # Drop entries older than 30 days
-            if ts < cutoff_30d:
-                logger.info(f"Ageing off stream {entry_id}")
-                self.redis.xdel(stream, entry_id)
-                continue
-
-            # Decode fields once (real Redis returns bytes)
-            decoded = {k.decode(): v.decode() for k, v in fields.items()}
-
-            hunt_id = decoded.get("hunt_id")
-            if not hunt_id:
-                self.redis.xdel(stream, entry_id)
-                continue
-
-            # Get the hunt record
+        for key in hunt_keys:
+            hunt_id = self._decode(key)
             raw = self.redis.get(hunt_id)
             if not raw:
-                self.redis.xdel(stream, entry_id)
+                self.delete_hunt(hunt_id)
                 continue
-
             try:
                 event = azm.RetrohuntEvent.model_validate_json(raw)
-                status = event.entity.status
                 submitted = event.entity.submitted_time
-                if submitted is not None and submitted.tzinfo is not None:
+                if submitted is None:
+                    self.delete_hunt(hunt_id)
+                    continue
+                if submitted.tzinfo is None:
                     submitted = submitted.replace(tzinfo=timezone.utc)
-            except Exception as e:
-                logger.error(f"Error parsing hunt {hunt_id}: {e}")
+                else:
+                    submitted = submitted.astimezone(timezone.utc)
+            except (ValidationError, ValueError, TypeError):
+                logger.exception("Removing invalid hunt record %s", hunt_id)
+                self.delete_hunt(hunt_id)
                 continue
+            if submitted < cutoff_long or (
+                submitted < cutoff_short and event.entity.status != azm.HuntState.COMPLETED
+            ):
+                logger.info("Ageing off hunt %s", hunt_id)
+                self.delete_hunt(hunt_id)
 
-            # Drop stale or incomplete hunts older than 3 days
-            if submitted < cutoff_3d and status != azm.RetrohuntEvent.RetrohuntAction.Completed:
-                logger.info(f"Ageing off incomplete stream {entry_id}")
-                self.redis.xdel(stream, entry_id)
+    def _cleanup_stream(self, cutoff_long, cutoff_short):
+        """Prune expired submissions and shards, including orphaned messages."""
+        logger.info("Cleaning streams...")
+        stream = self.RETROHUNT_JOB
+        cursor = "-"
+        while True:
+            entries = self.redis.xrange(stream, min=cursor, max="+", count=200)
+            if not entries:
+                break
+            stale = []
+            for entry_id, fields in entries:
+                entry_text = self._decode(entry_id)
+                timestamp = datetime.fromtimestamp(int(entry_text.split("-", 1)[0]) / 1000, tz=timezone.utc)
+                decoded = {self._decode(k): self._decode(v) for k, v in fields.items()}
+                hunt_id = decoded.get("hunt_id")
+                if timestamp < cutoff_long or not hunt_id:
+                    stale.append(entry_id)
+                    continue
+                raw = self.redis.get(hunt_id)
+                if not raw:
+                    stale.append(entry_id)
+                    continue
+                try:
+                    event = azm.RetrohuntEvent.model_validate_json(raw)
+                    submitted = event.entity.submitted_time
+                    if submitted is None:
+                        stale.append(entry_id)
+                        continue
+                    if submitted.tzinfo is None:
+                        submitted = submitted.replace(tzinfo=timezone.utc)
+                    else:
+                        submitted = submitted.astimezone(timezone.utc)
+                    if submitted < cutoff_short and event.entity.status != azm.HuntState.COMPLETED:
+                        stale.append(entry_id)
+                except (ValidationError, ValueError, TypeError):
+                    logger.warning("Removing invalid stream entry for hunt %s", hunt_id)
+                    stale.append(entry_id)
+            if stale:
+                self.redis.xack(stream, self.RETROHUNT_GROUP, *stale)
+                self.redis.xdel(stream, *stale)
+            cursor = f"({self._decode(entries[-1][0])}"
+
+    def _cleanup_orphaned_shards(self):
+        """Clear distributed hunt state remaining after a lost or deleted parent."""
+        logger.info("Cleaning orphaned distributed hunt keys...")
+        cursor = 0
+        # Only per-hunt keys match this pattern; pool keys use another prefix.
+        orphan_ids = set()
+        while True:
+            cursor, keys = self.redis.scan(cursor=cursor, match="retrohunt:hunt_*:*", count=200)
+            for key in keys:
+                parts = self._decode(key).split(":", 2)
+                if len(parts) == 3 and parts[1].startswith("hunt_"):
+                    orphan_ids.add(parts[1])
+            if cursor == 0:
+                break
+        for hunt_id in orphan_ids:
+            if not self.redis.exists(hunt_id):
+                self._delete_hunt_state(hunt_id)
+
+    def _cleanup_scheduler_pools(self):
+        """Prune abandoned waiting shards and worker reservations from all pools."""
+        logger.info("Cleaning distributed scheduler pools...")
+        cursor = 0
+        pool_keys = []
+        while True:
+            cursor, keys = self.redis.scan(cursor=cursor, match="retrohunt:pool:*", count=200)
+            pool_keys.extend(keys)
+            if cursor == 0:
+                break
+        now = datetime.now(timezone.utc).timestamp()
+        terminal_cache = {}
+
+        def inactive(hunt_id):
+            if hunt_id not in terminal_cache:
+                raw = self.redis.get(hunt_id)
+                if raw is None or self.redis.exists(f"retrohunt:{hunt_id}:cancel"):
+                    terminal_cache[hunt_id] = True
+                else:
+                    try:
+                        event = azm.RetrohuntEvent.model_validate_json(raw)
+                        terminal_cache[hunt_id] = event.entity.status in {
+                            azm.HuntState.COMPLETED,
+                            azm.HuntState.FAILED,
+                            azm.HuntState.CANCELLED,
+                        }
+                    except (ValidationError, ValueError, TypeError):
+                        terminal_cache[hunt_id] = True
+            return terminal_cache[hunt_id]
+
+        for key in pool_keys:
+            key_str = self._decode(key)
+            if not key_str.endswith((":hunts", ":waiting", ":slots")):
                 continue
+            suffix = key_str.rsplit(":", 1)[-1]
+            cursor = 0
+            removals = []
+            while True:
+                cursor, entries = self.redis.zscan(name=key_str, cursor=cursor, count=200)
+                for raw_member, expiry in entries:
+                    member = self._decode(raw_member)
+                    hunt_id = member if suffix == "hunts" else member.split(":", 1)[0]
+                    if suffix == "slots" and expiry <= now:
+                        removals.append(raw_member)
+                    elif not hunt_id.startswith("hunt_") or inactive(hunt_id):
+                        removals.append(raw_member)
+                if cursor == 0:
+                    break
+            for offset in range(0, len(removals), 200):
+                self.redis.zrem(key_str, *removals[offset : offset + 200])
 
     def _cleanup_locks(self):
         """Remove retrohunt job locks that are invalid."""
