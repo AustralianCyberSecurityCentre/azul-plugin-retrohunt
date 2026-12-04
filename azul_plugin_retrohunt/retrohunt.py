@@ -385,22 +385,27 @@ class RetrohuntService:
             cursor = f"({self._decode(entries[-1][0])}"
 
     def _cleanup_orphaned_shards(self):
-        """Clear distributed hunt state remaining after a lost or deleted parent."""
+        """Remove orphaned hunt state without deleting healthy worker locks."""
         logger.info("Cleaning orphaned distributed hunt keys...")
         cursor = 0
-        # Only per-hunt keys match this pattern; pool keys use another prefix.
-        orphan_ids = set()
+        orphan_keys = []
         while True:
             cursor, keys = self.redis.scan(cursor=cursor, match="retrohunt:hunt_*:*", count=200)
             for key in keys:
-                parts = self._decode(key).split(":", 2)
-                if len(parts) == 3 and parts[1].startswith("hunt_"):
-                    orphan_ids.add(parts[1])
+                key_str = self._decode(key)
+                parts = key_str.split(":", 2)
+                if len(parts) != 3 or not parts[1].startswith("hunt_"):
+                    continue
+                # Live locks are owned by the worker and expire by TTL. The
+                # separate lock cleanup removes locks with no expiry.
+                if parts[2] == "lock":
+                    continue
+                if not self.redis.exists(parts[1]):
+                    orphan_keys.append(key_str)
             if cursor == 0:
                 break
-        for hunt_id in orphan_ids:
-            if not self.redis.exists(hunt_id):
-                self._delete_hunt_state(hunt_id)
+        for offset in range(0, len(orphan_keys), 200):
+            self.redis.delete(*orphan_keys[offset : offset + 200])
 
     def _cleanup_scheduler_pools(self):
         """Prune abandoned waiting shards and worker reservations from all pools."""
