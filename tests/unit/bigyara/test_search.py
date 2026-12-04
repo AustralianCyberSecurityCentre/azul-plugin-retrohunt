@@ -69,7 +69,6 @@ class TestSearch(unittest.TestCase):
                         data_callback=None,
                     )
 
-
     def test_narrow_phase_no_candidates_does_not_create_executor(self):
         """Empty narrow-phase candidates must not compile or start a thread pool."""
         with (
@@ -88,7 +87,6 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(result, {})
         executor.assert_not_called()
         compile_rules.assert_not_called()
-
 
     def test_narrow_phase_compiles_and_scans_once_per_file(self):
         """Two candidate rules share one real scan; unrelated matches stay excluded."""
@@ -153,7 +151,6 @@ class TestSearch(unittest.TestCase):
         timeout_calls.assert_called_once_with(60)
         self.assertEqual(released, [("candidate", True)])
 
-
     def test_boolean_unsearchable_condition_is_rejected(self):
         """A condition with no proven positive searchable path must be rejected."""
         plan = SimpleNamespace(
@@ -179,7 +176,6 @@ class TestSearch(unittest.TestCase):
                 preferred_searches_per_index=64,
                 hard_searches_per_index=1000,
             )
-
 
     def test_boolean_fallback_or_searches_every_extracted_atom(self):
         """A proven restrictive rule may OR all atoms if budgeting removes its plan."""
@@ -230,7 +226,6 @@ class TestSearch(unittest.TestCase):
             len(expected_atoms),
         )
 
-
     def test_threshold_preserves_duplicate_shared_stage_votes(self):
         """Distinct YARA strings sharing one atom stage must still count separately."""
         shared_stage = ((b"shared_atom",),)
@@ -258,7 +253,6 @@ class TestSearch(unittest.TestCase):
         )
 
         self.assertSetEqual(matches, {"shared-file"})
-
 
     def test_and_limit_retains_only_configured_number_of_operands(self):
         """The configured AND limit should cap retained broad-phase operands."""
@@ -289,7 +283,6 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(limit_events[0]["original_count"], 4)
         self.assertEqual(limit_events[0]["kept_count"], 2)
         self.assertEqual(len(limit_events[0]["omitted"]), 2)
-
 
     def test_preferred_searches_per_index_does_not_prune_direct_string_and(self):
         """The preferred budget must not remove strings from a direct AND clause."""
@@ -326,7 +319,6 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(selected_cost, 4)
         self.assertSetEqual(selected_stage_keys, set(stage_keys))
         self.assertEqual(selected_expression, expression)
-
 
     def test_preferred_searches_per_index_prunes_complex_boolean_plan(self):
         """The preferred budget should still prune complete Boolean operands."""
@@ -383,7 +375,6 @@ class TestSearch(unittest.TestCase):
             selected_stage_keys,
         )
 
-
     def test_boolean_or_absorption_removes_redundant_and_branch(self):
         """A OR (A AND B) should simplify to A regardless of child order."""
         stage_a = ("stage", ((b"absorb-a",),))
@@ -398,7 +389,6 @@ class TestSearch(unittest.TestCase):
             _make_bool_or([redundant_and, stage_a]),
             stage_a,
         )
-
 
     def test_boolean_or_absorption_does_not_remove_unrelated_and_branches(self):
         """Absorption must not simplify OR branches unless one contains a full sibling."""
@@ -420,7 +410,6 @@ class TestSearch(unittest.TestCase):
             _make_bool_or([left_and, right_and]),
             expected_two_ands,
         )
-
 
     def test_and_limit_counts_only_direct_string_stages(self):
         """Nested OR and threshold operands must not consume the direct-string AND limit."""
@@ -478,7 +467,6 @@ class TestSearch(unittest.TestCase):
         self.assertIn(nested_or, limited_children)
         self.assertIn(nested_threshold, limited_children)
 
-
     def test_preferred_budget_does_not_partially_prune_threshold(self):
         """A threshold must stay complete even when its cost exceeds the preferred budget."""
         stage_keys = [((f"threshold-{index}".encode(),),) for index in range(4)]
@@ -515,7 +503,6 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(selected_cost, 4)
         self.assertEqual(selected_expression[0], "threshold")
         self.assertEqual(selected_expression[1], 2)
-
 
     def test_single_search_and_batching_preserves_or_boundary(self):
         """Batch direct AND strings, but never combine strings across an OR boundary."""
@@ -576,4 +563,3 @@ class TestSearch(unittest.TestCase):
 
         self.assertIn(("stage", stage_c), combined_expression[1])
         self.assertNotIn("$c", combined_stage["labels"])
-

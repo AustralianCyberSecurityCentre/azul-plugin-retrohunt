@@ -144,5 +144,3 @@ class TestWorkerRetries(TestCase):
         self.assertEqual(stored.entity.error, "Reached maximum number of retries (10).")
         self.assertIsNotNone(stored.entity.processing_end)
         self.assertEqual(self.fake_redis.xpending("retrohunt-jobs", "retrohunt-workers")["pending"], 0)
-
-
