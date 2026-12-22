@@ -68,36 +68,62 @@ def _pool_keys(settings):
 def _reserve_worker(redis_client, hunt_id, token, settings):
     """Atomically enforce job quotas using expiring Redis reservations."""
     active, slots = _pool_keys(settings)
+
+    # Execute the reservation logic atomically in Redis to prevent multiple
+    # workers from claiming the same available capacity.
     lua = """
+    -- Remove expired worker reservations from the sorted set.
+    -- Scores represent lease expiry timestamps.
     redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])
+
+    -- Remove hunts that no longer exist or have been cancelled.
+    -- KEYS[1] contains active hunts, while KEYS[2] tracks worker reservations.
     local hunts = redis.call('ZRANGE', KEYS[1], 0, -1)
     for _, hunt in ipairs(hunts) do
       if redis.call('EXISTS', hunt) == 0 or redis.call('EXISTS', 'retrohunt:' .. hunt .. ':cancel') == 1 then
         redis.call('ZREM', KEYS[1], hunt)
       end
     end
+
+    -- Retrieve the remaining active hunts and calculate worker allocations.
+    -- Each hunt receives up to two baseline workers, subject to pool capacity.
     hunts = redis.call('ZRANGE', KEYS[1], 0, -1)
     local count = tonumber(ARGV[2])
     local baseline = math.min(2, count)
     local remaining = count
     local allowed = 0
+
     for _, hunt in ipairs(hunts) do
       local q = math.min(baseline, remaining)
       remaining = remaining - q
       if hunt == ARGV[3] then allowed = q end
     end
+
+    -- Assign any remaining capacity to the first hunt in the active list.
     if #hunts > 0 and hunts[1] == ARGV[3] then allowed = allowed + remaining end
     if allowed == 0 then return 0 end
+
+    -- Count existing reservations belonging to the requesting hunt.
+    -- Reservation members use the format "hunt_id:token".
     local current = 0
     for _, item in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
       if string.sub(item, 1, string.len(ARGV[3]) + 1) == ARGV[3] .. ':' then
         current = current + 1
       end
     end
+
+    -- Reject the reservation if the hunt has reached its allocation
+    -- or the overall worker pool is already full.
     if current >= allowed or redis.call('ZCARD', KEYS[2]) >= count then return 0 end
+
+    -- Reserve a worker slot with an expiry timestamp.
+    -- The reservation expires unless its lease is renewed.
     redis.call('ZADD', KEYS[2], ARGV[4], ARGV[3] .. ':' .. ARGV[5])
     return 1
     """
+
+    # Pass the Redis keys and reservation parameters into the Lua script.
+    # Redis executes the entire script atomically.
     now = time()
     return bool(
         redis_client.eval(

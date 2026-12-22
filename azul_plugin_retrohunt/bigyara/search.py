@@ -333,8 +333,6 @@ def search_batched(
                 raise ProgressCallbackException("Exception in progress callback") from exc
 
     def data(path, config):
-        if data_callback is None:
-            raise ValueError("Invalid data callback")
         try:
             return data_callback(path, config)
         except CancelException:
